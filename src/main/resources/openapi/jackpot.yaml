@@ -1,0 +1,152 @@
+openapi: 3.0.3
+info:
+  title: Jackpot service
+  version: 1.0.0
+  description: Publish a bet, then ask for its one reward decision after Kafka processing.
+tags:
+  - name: Bets
+    description: Submit a stake to Kafka and request its reward separately once the contribution exists.
+paths:
+  /bets:
+    post:
+      tags: [Bets]
+      operationId: submitBet
+      summary: Publish one bet
+      description: Wait for broker acknowledgement. A consumer will contribute asynchronously if the jackpot exists.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BetRequest'
+            example: {betId: bet-1, userId: user-1, jackpotId: always-win, betAmount: 20.00}
+      responses:
+        '202':
+          description: Kafka acknowledged the event. Use the same ID on retries.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedBet'
+              example: {betId: bet-1}
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '503':
+          description: Publication failed or timed out. Delivery is uncertain.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example: {code: PUBLICATION_FAILED, message: Kafka did not confirm delivery. Retry with the same betId.}
+  /bets/{betId}/evaluation:
+    post:
+      tags: [Bets]
+      operationId: evaluateBet
+      summary: Evaluate or replay one bet
+      description: Draw once against the live jackpot. Replays return the original result. No body or client payout is accepted.
+      parameters:
+        - name: betId
+          in: path
+          required: true
+          description: Globally unique ID supplied at submission.
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$'
+          example: bet-1
+      responses:
+        '200':
+          description: A committed decision. Only wins include rewardAmount.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvaluationResponse'
+              examples:
+                win:
+                  value: {betId: bet-1, won: true, rewardAmount: 1001.00}
+                loss:
+                  value: {betId: bet-2, won: false}
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '404':
+          description: No contribution is visible. Retry briefly while consumption is pending. Unknown jackpots stay ineligible.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example: {code: NO_CONTRIBUTION, message: No contribution yet. Processing may be pending.}
+components:
+  responses:
+    InvalidInput:
+      description: Invalid identifier, JSON or stake. No bet is published.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example: {code: INVALID_REQUEST, message: Submit nonblank IDs and a positive numeric stake with at most two fractional digits.}
+  schemas:
+    BetRequest:
+      type: object
+      description: One stake in a configured pool. Resend exactly the same business data when retrying a bet ID.
+      additionalProperties: false
+      required: [betId, userId, jackpotId, betAmount]
+      properties:
+        betId:
+          type: string
+          description: Global retry key usable as a single URL path segment.
+          pattern: '^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$'
+          example: bet-1
+        userId:
+          type: string
+          description: Nonblank owner of any resulting reward.
+          x-field-extra-annotation: '@jakarta.validation.constraints.NotBlank'
+          maxLength: 128
+          pattern: '.*\S.*'
+          example: user-1
+        jackpotId:
+          type: string
+          description: Nonblank configured pool ID and Kafka partition key.
+          x-field-extra-annotation: '@jakarta.validation.constraints.NotBlank'
+          maxLength: 128
+          pattern: '.*\S.*'
+          example: always-win
+        betAmount:
+          type: number
+          description: Positive stake with up to 16 integer digits and at most two fractional digits, including trailing zeros.
+          minimum: 0.01
+          maximum: 9999999999999999.99
+          multipleOf: 0.01
+          x-field-extra-annotation: '@jakarta.validation.constraints.Digits(integer = 16, fraction = 2)'
+          example: 20.00
+    AcceptedBet:
+      type: object
+      description: The broker confirmed publication for this ID. The contribution may still be pending.
+      required: [betId]
+      properties:
+        betId:
+          type: string
+          example: bet-1
+    EvaluationResponse:
+      type: object
+      description: The first committed decision for this bet, including the entire pre-reset pool on a win.
+      required: [betId, won]
+      properties:
+        betId:
+          type: string
+          example: bet-1
+        won:
+          type: boolean
+          example: true
+        rewardAmount:
+          type: number
+          description: Amount awarded to the stored user. Omitted for a loss.
+          example: 1001.00
+    ApiError:
+      type: object
+      description: A stable code distinguishes pending processing, invalid input and unconfirmed publication.
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          example: NO_CONTRIBUTION
+        message:
+          type: string
+          example: No contribution yet. Processing may be pending.

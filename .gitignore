@@ -1,0 +1,8 @@
+/target/
+.idea/
+.vscode/
+*.iml
+*.log
+*.zip
+.env
+.DS_Store
